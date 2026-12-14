@@ -325,9 +325,13 @@ def iter_input_safetensors(input_dir: Path) -> Iterable[Path]:
         yield single
         return
 
-    found = sorted(input_dir.glob("*.safetensors"))
+    found = sorted(
+        f
+        for f in input_dir.glob("*.safetensors")
+        if not (f.name.startswith("layer_") and (f.name.endswith("_core.safetensors") or f.name.endswith("_experts.safetensors")))
+    )
     if not found:
-        raise FileNotFoundError(f"No .safetensors files found in {input_dir}")
+        raise FileNotFoundError(f"No source .safetensors files found in {input_dir}")
     for f in found:
         yield f
 
@@ -341,6 +345,12 @@ def cmd_shard_hf(args: argparse.Namespace) -> int:
     config_path = input_dir / "config.json"
     hf_cfg = json.loads(config_path.read_text(encoding="utf-8")) if config_path.exists() else {}
 
+    # Auto-detect MoE vs Dense from config.json when requested (or if MoE has 0 experts).
+    cfg_experts = int(hf_cfg.get("num_experts", hf_cfg.get("num_local_experts", 0)) or 0)
+    resolved_arch = args.arch
+    if resolved_arch == "auto":
+        resolved_arch = "moe" if cfg_experts > 0 else "dense"
+
     # Group tensor locations by target shard key so we stream directly from input files.
     grouped_tensors = defaultdict(list)
     shard_meta = {}
@@ -352,7 +362,7 @@ def cmd_shard_hf(args: argparse.Namespace) -> int:
         for tname, info in header.items():
             if tname == "__metadata__":
                 continue
-            layer_id, expert_id, kind, tier_hint, shard_id = classify_tensor(tname, args.arch)
+            layer_id, expert_id, kind, tier_hint, shard_id = classify_tensor(tname, resolved_arch)
             max_layer_seen = max(max_layer_seen, layer_id)
             if expert_id is not None:
                 max_expert_seen = max(max_expert_seen, expert_id)
@@ -454,13 +464,19 @@ def cmd_shard_hf(args: argparse.Namespace) -> int:
             "num_experts",
             hf_cfg.get("num_local_experts", max_expert_seen + 1 if max_expert_seen >= 0 else 0),
         )
+        or 0
     )
-    experts_per_tok = int(hf_cfg.get("num_experts_per_tok", 2 if args.arch == "moe" else 0))
+    if num_experts == 0:
+        resolved_arch = "dense"
+        experts_per_tok = 0
+    else:
+        resolved_arch = "moe"
+        experts_per_tok = int(hf_cfg.get("num_experts_per_tok", 2) or 2)
 
     manifest = {
         "format_version": 1,
         "model_name": args.model_name or input_dir.name,
-        "arch": args.arch,
+        "arch": resolved_arch,
         "num_layers": num_layers,
         "num_experts": num_experts,
         "num_experts_per_tok": experts_per_tok,
@@ -490,7 +506,7 @@ def build_parser() -> argparse.ArgumentParser:
     hf = sub.add_parser("shard-hf", help="Shard an existing HuggingFace safetensors directory")
     hf.add_argument("--input-dir", required=True)
     hf.add_argument("--out-dir", required=True)
-    hf.add_argument("--arch", choices=["moe", "dense"], default="moe")
+    hf.add_argument("--arch", choices=["auto", "moe", "dense"], default="auto")
     hf.add_argument("--model-name", default=None)
     hf.add_argument("--alignment", type=int, default=MIN_ALIGNMENT)
     hf.set_defaults(func=cmd_shard_hf)

@@ -5,4 +5,5 @@ pub mod gui;
 pub mod memory;
 pub mod metrics;
 pub mod sysmon;
+pub mod tokenizer;
 pub mod version;

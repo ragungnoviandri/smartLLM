@@ -262,6 +262,9 @@ pub struct SmartLlmGuiApp {
     chat_max_tokens: usize,
     chat_temperature: f32,
     last_tok_per_sec: f32,
+    chat_busy: bool,
+    chat_tx: mpsc::Sender<Result<crate::engine::model_runner::GenerationResult, String>>,
+    chat_rx: mpsc::Receiver<Result<crate::engine::model_runner::GenerationResult, String>>,
 }
 
 impl SmartLlmGuiApp {
@@ -296,6 +299,7 @@ impl SmartLlmGuiApp {
             .unwrap_or_else(|| settings.last_manifest_path.clone());
 
         let (catalog_tx, catalog_rx) = mpsc::channel();
+        let (chat_tx, chat_rx) = mpsc::channel();
         let catalog_models =
             match catalog::load_catalog(Some(Path::new("catalog/models_catalog.json"))) {
                 Ok(cat) => cat.models,
@@ -358,13 +362,16 @@ impl SmartLlmGuiApp {
             server_child: None,
             chat_messages: vec![ChatMessage {
                 is_user: false,
-                content: "Halo! Ini adalah pratinjau Chat / Playground smartLLM. Kirim pesan untuk menguji alur routing 4-Tier cache + metrik tok/s secara langsung (generasi teks nyata akan aktif di Fase 3).".to_string(),
-                meta: Some("System • Preview Fase 2".to_string()),
+                content: "Halo! Muat model nyata (misalnya SmolLM2-135M-Instruct dari Library Lokal) lalu kirim pesan di bawah untuk inferensi AI nyata (atau gunakan Dummy MoE untuk simulasi cache).".to_string(),
+                meta: Some("System • Fase 3 Ready".to_string()),
             }],
             chat_input: String::new(),
-            chat_max_tokens: 64,
+            chat_max_tokens: 32,
             chat_temperature: 0.7,
             last_tok_per_sec: 0.0,
+            chat_busy: false,
+            chat_tx,
+            chat_rx,
         };
 
         if let Some(path) = initial_manifest {
@@ -842,11 +849,6 @@ impl SmartLlmGuiApp {
         PathBuf::from(self.download_root_dir.trim()).join(catalog::repo_slug(repo_id))
     }
 
-    fn model_shard_dir(&self, repo_id: &str) -> PathBuf {
-        PathBuf::from(self.download_root_dir.trim())
-            .join(format!("{}_sharded", catalog::repo_slug(repo_id)))
-    }
-
     fn is_repo_active(&self, repo_id: &str) -> bool {
         self.active_downloads.iter().any(|d| d.repo == repo_id)
     }
@@ -922,11 +924,10 @@ impl SmartLlmGuiApp {
             self.push_log("Proses sharding sedang berjalan.");
             return;
         }
-        let out_dir = self.model_shard_dir(&model_name);
+        let out_dir = input_dir.clone();
         self.sharding_busy = true;
         self.push_log(format!(
-            "Mulai memecah (shard) '{}' ke '{}'...",
-            input_dir.display(),
+            "Mulai memecah (shard) langsung di '{}'...",
             out_dir.display()
         ));
         catalog::spawn_shard_model(
@@ -1050,6 +1051,27 @@ impl SmartLlmGuiApp {
             });
             return;
         };
+
+        // If the loaded model directory is a real HuggingFace checkpoint (e.g. SmolLM2-135M),
+        // run real autoregressive Transformer inference in a background thread!
+        let model_dir = store.base_dir().to_path_buf();
+        if crate::engine::model_runner::is_runnable_hf_dir(&model_dir) {
+            if self.chat_busy {
+                return;
+            }
+            self.chat_busy = true;
+            let max_tok = self.chat_max_tokens;
+            let tx = self.chat_tx.clone();
+            std::thread::spawn(move || {
+                let res = crate::engine::model_runner::generate_reply_from_dir(
+                    &model_dir,
+                    &prompt,
+                    max_tok,
+                );
+                let _ = tx.send(res);
+            });
+            return;
+        }
 
         let model_name = store.manifest().model_name.clone();
         let keys: Vec<ShardKey> = store.manifest().shards.iter().map(|s| s.key()).collect();
@@ -1226,14 +1248,18 @@ impl SmartLlmGuiApp {
         // 4. Kotak Input Prompt
         ui.horizontal(|ui| {
             let enter = ui
-                .add(
+                .add_enabled(
+                    !self.chat_busy,
                     egui::TextEdit::singleline(&mut self.chat_input)
-                        .hint_text("Ketik pesan atau prompt uji di sini, lalu tekan Enter...")
-                        .desired_width(ui.available_width() - 80.0),
+                        .hint_text("Ketik pesan (misal: Hello!) lalu tekan Enter...")
+                        .desired_width(ui.available_width() - 100.0),
                 )
                 .lost_focus()
                 && ui.input(|i| i.key_pressed(egui::Key::Enter));
-            if ui
+            if self.chat_busy {
+                ui.spinner();
+                ui.label("Berpikir...");
+            } else if ui
                 .button(RichText::new("Kirim").strong().color(Color32::from_rgb(34, 211, 238)))
                 .clicked()
                 || enter
@@ -1701,7 +1727,7 @@ impl SmartLlmGuiApp {
 
             let local_dir = self.model_local_dir(&m.id);
             let already_downloaded = catalog::dir_has_safetensors(&local_dir);
-            let shard_manifest = self.model_shard_dir(&m.id).join("shard_index.json");
+            let shard_manifest = local_dir.join("shard_index.json");
             let already_sharded = shard_manifest.is_file();
 
             egui::Frame::group(ui.style())
@@ -1998,6 +2024,34 @@ impl eframe::App for SmartLlmGuiApp {
         }
 
         self.poll_catalog_events();
+        while let Ok(res) = self.chat_rx.try_recv() {
+            self.chat_busy = false;
+            match res {
+                Ok(gen) => {
+                    self.last_tok_per_sec = gen.tok_per_sec;
+                    let reply_txt = if gen.text.is_empty() {
+                        "(Model menghasilkan respons kosong)".to_string()
+                    } else {
+                        gen.text
+                    };
+                    self.chat_messages.push(ChatMessage {
+                        is_user: false,
+                        content: reply_txt,
+                        meta: Some(format!(
+                            "{} tok • {:.2} tok/s • {:.1}s",
+                            gen.tokens_generated, gen.tok_per_sec, gen.elapsed_secs
+                        )),
+                    });
+                }
+                Err(err) => {
+                    self.chat_messages.push(ChatMessage {
+                        is_user: false,
+                        content: format!("Error inferensi: {err}"),
+                        meta: Some("Error".to_string()),
+                    });
+                }
+            }
+        }
         if let Some((_, _, created_at)) = &self.catalog_status {
             if created_at.elapsed() >= Duration::from_secs(6) {
                 self.catalog_status = None;
@@ -2005,7 +2059,11 @@ impl eframe::App for SmartLlmGuiApp {
         }
         self.refresh_tray_telemetry();
         self.capture_window_state(ctx);
-        if !self.active_downloads.is_empty() || self.hf_search_busy || self.sharding_busy {
+        if !self.active_downloads.is_empty()
+            || self.hf_search_busy
+            || self.sharding_busy
+            || self.chat_busy
+        {
             ctx.request_repaint_after(Duration::from_millis(200));
         } else {
             ctx.request_repaint_after(Duration::from_secs(2));
