@@ -1,0 +1,37 @@
+[package]
+name = "smart_llm"
+version = "0.1.14"
+edition = "2021"
+description = "Dynamic-Shard Hybrid LLM Inference Engine with 4-Tier Memory Hierarchy"
+
+[features]
+default = ["cpu-mock", "gui"]
+cpu-mock = []
+cuda = []
+gui = ["dep:eframe", "dep:tray-icon", "dep:rfd", "dep:raw-window-handle"]
+
+[[bin]]
+name = "smart_llm"
+path = "src/main.rs"
+
+[[bin]]
+name = "smartllm-gui"
+path = "src/bin/smartllm-gui.rs"
+required-features = ["gui"]
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+memmap2 = "0.9"
+safetensors = "0.4"
+dashmap = "6"
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = "0.3"
+eframe = { version = "0.31", optional = true }
+tray-icon = { version = "0.28", optional = true }
+rfd = { version = "0.15", optional = true }
+raw-window-handle = { version = "0.6", optional = true }
+
+[dev-dependencies]
+tempfile = "3"

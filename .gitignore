@@ -1,0 +1,7 @@
+/target
+*.safetensors
+models/
+tmp_shards/
+__pycache__/
+.venv/
+*.pyc

@@ -1,0 +1,77 @@
+{
+  "version": 1,
+  "models": [
+    {
+      "id": "allenai/OLMoE-1B-7B-0125-Instruct",
+      "name": "OLMoE 1B-7B Instruct",
+      "arch": "moe",
+      "params_total": "7B",
+      "params_active": "1B",
+      "size_bf16_gb": 14.0,
+      "size_w4_gb": 4.0,
+      "vram_fit": "ideal",
+      "fit_note": "Paling ringan untuk uji coba awal end-to-end di RTX 4070 8 GB.",
+      "hf_url": "https://huggingface.co/allenai/OLMoE-1B-7B-0125-Instruct"
+    },
+    {
+      "id": "Qwen/Qwen1.5-MoE-A2.7B-Chat",
+      "name": "Qwen1.5 MoE A2.7B Chat",
+      "arch": "moe",
+      "params_total": "14.3B",
+      "params_active": "2.7B",
+      "size_bf16_gb": 28.6,
+      "size_w4_gb": 8.0,
+      "vram_fit": "ideal",
+      "fit_note": "Pas untuk uji 4-Tier offloading di 8 GB VRAM + 32 GB RAM.",
+      "hf_url": "https://huggingface.co/Qwen/Qwen1.5-MoE-A2.7B-Chat"
+    },
+    {
+      "id": "deepseek-ai/DeepSeek-V2-Lite-Chat",
+      "name": "DeepSeek-V2-Lite Chat",
+      "arch": "moe",
+      "params_total": "16B",
+      "params_active": "2.4B",
+      "size_bf16_gb": 31.5,
+      "size_w4_gb": 9.0,
+      "vram_fit": "ideal",
+      "fit_note": "Keluarga DeepSeek ringan (arsitektur MLA + MoE).",
+      "hf_url": "https://huggingface.co/deepseek-ai/DeepSeek-V2-Lite-Chat"
+    },
+    {
+      "id": "Qwen/Qwen3-30B-A3B",
+      "name": "Qwen3 30B-A3B (MoE)",
+      "arch": "moe",
+      "params_total": "30.5B",
+      "params_active": "3.3B",
+      "size_bf16_gb": 61.0,
+      "size_w4_gb": 16.0,
+      "vram_fit": "ideal",
+      "fit_note": "Target utama 30B di VRAM 8 GB (hanya 3.3B aktif per token).",
+      "hf_url": "https://huggingface.co/Qwen/Qwen3-30B-A3B"
+    },
+    {
+      "id": "mistralai/Mixtral-8x7B-Instruct-v0.1",
+      "name": "Mixtral 8x7B Instruct v0.1",
+      "arch": "moe",
+      "params_total": "46.7B",
+      "params_active": "12.9B",
+      "size_bf16_gb": 93.4,
+      "size_w4_gb": 24.0,
+      "vram_fit": "tight",
+      "fit_note": "Bobot aktif cukup besar; butuh offload intensif RAM + SSD.",
+      "hf_url": "https://huggingface.co/mistralai/Mixtral-8x7B-Instruct-v0.1"
+    },
+    {
+      "id": "deepseek-ai/DeepSeek-V4.1-Flash",
+      "name": "DeepSeek-V4.1-Flash",
+      "arch": "moe",
+      "params_total": "552B + 196B Engram",
+      "params_active": "8B-16B",
+      "size_bf16_gb": 550.0,
+      "size_w4_gb": 261.0,
+      "vram_fit": "too_large",
+      "fit_note": "Terlalu besar untuk laptop 8 GB VRAM / 32 GB RAM (hanya untuk riset Tier 3).",
+      "hf_url": "https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash"
+    }
+  ]
+}
