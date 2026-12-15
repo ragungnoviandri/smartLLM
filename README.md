@@ -123,9 +123,8 @@ cargo test --offline --no-default-features --features cpu-mock --lib --tests
 If **smartLLM** helps you learn Rust/CUDA or run local LLMs on modest hardware, consider supporting the project! Every donation goes directly toward hardware upgrades (RTX 5090 test rig) and faster development of **W4A16 4-Bit CUDA** & **Batched Prefill**.
 
 - 🌟 **Star this repository** on GitHub!
-- 💖 **GitHub Sponsors:** `[Add your GitHub Sponsors link here]`
-- ☕ **Buy Me a Coffee / Ko-fi:** `[Add your Ko-fi / BuyMeACoffee link here]`
-- 🇮🇩 **Saweria / Trakteer (Indonesia):** https://saweria.co/ragungnoviandri
+- 💖 **GitHub Sponsors:** [https://github.com/sponsors/ragungnoviandri](https://github.com/sponsors/ragungnoviandri)
+- 🇮🇩 **Saweria (Indonesia):** [https://saweria.co/ragungnoviandri](https://saweria.co/ragungnoviandri)
 
 ---
 
