@@ -125,7 +125,7 @@ If **smartLLM** helps you learn Rust/CUDA or run local LLMs on modest hardware, 
 - 🌟 **Star this repository** on GitHub!
 - 💖 **GitHub Sponsors:** `[Add your GitHub Sponsors link here]`
 - ☕ **Buy Me a Coffee / Ko-fi:** `[Add your Ko-fi / BuyMeACoffee link here]`
-- 🇮🇩 **Saweria / Trakteer (Indonesia):** `[Add your Saweria / Trakteer link here]`
+- 🇮🇩 **Saweria / Trakteer (Indonesia):** [`https://saweria.co/ragungnoviandri']
 
 ---
 
