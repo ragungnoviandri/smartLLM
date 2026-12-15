@@ -2235,6 +2235,17 @@ impl eframe::App for SmartLlmGuiApp {
 
         self.poll_catalog_events();
         while let Ok(line) = self.server_log_rx.try_recv() {
+            // Auto-extract live `tok/s` from `[PREFILL] ... • X.X tok/s` or `[API] RES ... X.XX tok/s`
+            if let Some(pos) = line.find(" tok/s") {
+                let prefix = &line[..pos];
+                if let Some(num_str) = prefix.split_whitespace().last() {
+                    if let Ok(val) = num_str.trim_matches(',').parse::<f32>() {
+                        if val > 0.0 {
+                            self.last_tok_per_sec = val;
+                        }
+                    }
+                }
+            }
             self.server_logs.push(line);
             if self.server_logs.len() > 200 {
                 let excess = self.server_logs.len() - 200;

@@ -1,6 +1,6 @@
 [package]
 name = "smart_llm"
-version = "0.1.14"
+version = "0.1.16"
 edition = "2021"
 description = "Dynamic-Shard Hybrid LLM Inference Engine with 4-Tier Memory Hierarchy"
 

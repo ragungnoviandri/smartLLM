@@ -101,6 +101,88 @@ pub fn swiglu(out: &mut [f32], gate: &[f32], up: &[f32]) {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn dot_f32_avx2(a: *const f32, b: *const f32, len: usize) -> f32 {
+    use std::arch::x86_64::*;
+    let mut acc0 = _mm256_setzero_ps();
+    let mut acc1 = _mm256_setzero_ps();
+    let mut i = 0usize;
+    let limit16 = len & !15;
+    while i < limit16 {
+        let a0 = _mm256_loadu_ps(a.add(i));
+        let b0 = _mm256_loadu_ps(b.add(i));
+        acc0 = _mm256_fmadd_ps(a0, b0, acc0);
+        let a1 = _mm256_loadu_ps(a.add(i + 8));
+        let b1 = _mm256_loadu_ps(b.add(i + 8));
+        acc1 = _mm256_fmadd_ps(a1, b1, acc1);
+        i += 16;
+    }
+    let sum256 = _mm256_add_ps(acc0, acc1);
+    let hi = _mm256_extractf128_ps::<1>(sum256);
+    let lo = _mm256_castps256_ps128(sum256);
+    let sum128 = _mm_add_ps(lo, hi);
+    let shuf = _mm_movehdup_ps(sum128);
+    let sums = _mm_add_ps(sum128, shuf);
+    let shuf2 = _mm_movehl_ps(sums, sums);
+    let mut acc = _mm_cvtss_f32(_mm_add_ss(sums, shuf2));
+    while i < len {
+        acc += *a.add(i) * *b.add(i);
+        i += 1;
+    }
+    acc
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn axpy_f32_avx2(out: *mut f32, x: *const f32, scale: f32, len: usize) {
+    use std::arch::x86_64::*;
+    let s = _mm256_set1_ps(scale);
+    let mut i = 0usize;
+    let limit8 = len & !7;
+    while i < limit8 {
+        let o = _mm256_loadu_ps(out.add(i));
+        let xv = _mm256_loadu_ps(x.add(i));
+        _mm256_storeu_ps(out.add(i), _mm256_fmadd_ps(s, xv, o));
+        i += 8;
+    }
+    while i < len {
+        *out.add(i) += scale * *x.add(i);
+        i += 1;
+    }
+}
+
+/// Fast SIMD dot product `dot(a, b)` using AVX2+FMA when available.
+#[inline]
+pub fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
+    let len = a.len().min(b.len());
+    #[cfg(target_arch = "x86_64")]
+    if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+        // SAFETY: `len <= a.len()` and `len <= b.len()`.
+        return unsafe { dot_f32_avx2(a.as_ptr(), b.as_ptr(), len) };
+    }
+    let mut acc = 0.0_f32;
+    for i in 0..len {
+        acc += a[i] * b[i];
+    }
+    acc
+}
+
+/// Fast SIMD accumulate `out[i] += scale * x[i]` using AVX2+FMA when available.
+#[inline]
+pub fn axpy_f32(out: &mut [f32], x: &[f32], scale: f32) {
+    let len = out.len().min(x.len());
+    #[cfg(target_arch = "x86_64")]
+    if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+        // SAFETY: `len <= out.len()` and `len <= x.len()`.
+        unsafe { axpy_f32_avx2(out.as_mut_ptr(), x.as_ptr(), scale, len) };
+        return;
+    }
+    for i in 0..len {
+        out[i] += scale * x[i];
+    }
+}
+
 /// Numerically stable in-place softmax.
 pub fn softmax_inplace(vals: &mut [f32]) {
     if vals.is_empty() {

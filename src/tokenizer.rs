@@ -354,11 +354,98 @@ pub fn parse_tool_calls(raw: &str) -> (String, Vec<ParsedToolCall>) {
         rest = &after_start[end + "</tool_call>".len()..];
     }
     cleaned.push_str(rest);
-    (cleaned.trim().to_string(), calls)
+    let cleaned_trimmed = cleaned.trim().to_string();
+
+    // Fallback: if the model emitted a JSON tool call `{"name": "...", "arguments": {...}}`
+    // (either standalone or preceded by text like `pong {"name": "shell", ...}`) without `<tool_call>` tags.
+    if calls.is_empty() && !cleaned_trimmed.is_empty() {
+        let stripped = cleaned_trimmed
+            .trim_start_matches("```json")
+            .trim_start_matches("```")
+            .trim_end_matches("```")
+            .trim();
+        if let (Some(start), Some(end)) = (stripped.find('{'), stripped.rfind('}')) {
+            if end > start {
+                let candidate = &stripped[start..=end];
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(candidate) {
+                    if let Some(name) = v.get("name").and_then(|n| n.as_str()) {
+                        let args_val = v
+                            .get("arguments")
+                            .cloned()
+                            .unwrap_or_else(|| serde_json::json!({}));
+                        let args_str = if let Some(s) = args_val.as_str() {
+                            s.to_string()
+                        } else {
+                            args_val.to_string()
+                        };
+                        calls.push(ParsedToolCall {
+                            id: "call_smartllm_1".to_string(),
+                            name: name.to_string(),
+                            arguments: args_str,
+                        });
+                        let before = stripped[..start].trim().to_string();
+                        return (before, calls);
+                    }
+                }
+            }
+        }
+    }
+
+    (cleaned_trimmed, calls)
+}
+
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        s.to_string()
+    } else {
+        let mut out: String = s.chars().take(max_chars).collect();
+        out.push_str("...");
+        out
+    }
+}
+
+/// Compacts verbose OpenAI `tools` JSON schemas (40-100 KB) into a concise signature list (~1-2 KB)
+/// so local models can still call every tool accurately without 10,000+ token prefill overhead.
+fn compact_tools_schema(raw_tools: &str) -> String {
+    let Ok(serde_json::Value::Array(arr)) = serde_json::from_str::<serde_json::Value>(raw_tools)
+    else {
+        return truncate_chars(raw_tools, 1500);
+    };
+    let mut lines = Vec::new();
+    for item in arr.iter().take(40) {
+        let func = item.get("function").unwrap_or(item);
+        let Some(name) = func.get("name").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let desc = func
+            .get("description")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .lines()
+            .next()
+            .unwrap_or("");
+        let params: Vec<&str> = func
+            .get("parameters")
+            .and_then(|p| p.get("properties"))
+            .and_then(|props| props.as_object())
+            .map(|obj| obj.keys().map(String::as_str).collect())
+            .unwrap_or_default();
+        lines.push(format!(
+            "- {name}({}): {}",
+            params.join(", "),
+            truncate_chars(desc, 90)
+        ));
+    }
+    if lines.is_empty() {
+        truncate_chars(raw_tools, 1500)
+    } else {
+        lines.join("\n")
+    }
 }
 
 impl BpeTokenizer {
-    /// Formats a multi-turn OpenAI `messages` list (plus optional `tools` JSON) into ChatML.
+    /// Formats a multi-turn OpenAI `messages` list (plus optional `tools` JSON) into ChatML
+    /// using a smart sliding window & compact tool signatures to keep local prefill fast.
     pub fn format_chat_messages(&self, messages: &[ChatTurn], tools_json: Option<&str>) -> String {
         let uses_chatml = self.added_tokens.contains_key("<|im_start|>")
             && self.added_tokens.contains_key("<|im_end|>");
@@ -366,7 +453,7 @@ impl BpeTokenizer {
         let mut system_parts = Vec::new();
         for m in messages {
             if m.role == "system" && !m.content.trim().is_empty() {
-                system_parts.push(m.content.trim().to_string());
+                system_parts.push(truncate_chars(m.content.trim(), 1200));
             }
         }
         if system_parts.is_empty() {
@@ -374,42 +461,43 @@ impl BpeTokenizer {
         }
         if let Some(tools) = tools_json {
             if !tools.trim().is_empty() {
+                let compact = compact_tools_schema(tools);
                 system_parts.push(format!(
-                    "# Tools\nYou may call one or more functions to assist with the user query.\n\
-                     You are provided with function signatures within <tools></tools> XML tags:\n\
-                     <tools>\n{tools}\n</tools>\n\
-                     For each function call, return a json object with function name and arguments within \
-                     <tool_call></tool_call> XML tags:\n\
-                     <tool_call>\n{{\"name\": \"<function-name>\", \"arguments\": <args-json-object>}}\n</tool_call>"
+                    "# Tools\nAvailable functions:\n{compact}\n\
+                     To call a tool, reply with:\n\
+                     <tool_call>{{\"name\": \"<function-name>\", \"arguments\": {{...}}}}</tool_call>"
                 ));
             }
         }
         let system_text = system_parts.join("\n\n");
 
+        // Sliding window: keep the most recent 6 non-system turns to prevent 20k+ token prefill stalls.
+        let non_system: Vec<&ChatTurn> = messages.iter().filter(|m| m.role != "system").collect();
+        let keep_start = non_system.len().saturating_sub(6);
+        let recent = &non_system[keep_start..];
+        let last_idx = recent.len().saturating_sub(1);
+
         let mut out = String::new();
         if uses_chatml {
             out.push_str(&format!("<|im_start|>system\n{system_text}<|im_end|>\n"));
-            for m in messages {
-                if m.role == "system" {
-                    continue;
-                }
+            for (i, m) in recent.iter().enumerate() {
+                let max_len = if i == last_idx { 1600 } else { 700 };
+                let body = truncate_chars(&m.content, max_len);
                 if m.role == "tool" {
                     out.push_str(&format!(
-                        "<|im_start|>user\n<tool_response>\n{}\n</tool_response><|im_end|>\n",
-                        m.content
+                        "<|im_start|>user\n<tool_response>\n{body}\n</tool_response><|im_end|>\n"
                     ));
                 } else {
-                    out.push_str(&format!("<|im_start|>{}\n{}<|im_end|>\n", m.role, m.content));
+                    out.push_str(&format!("<|im_start|>{}\n{body}<|im_end|>\n", m.role));
                 }
             }
             out.push_str("<|im_start|>assistant\n");
         } else {
             out.push_str(&format!("System: {system_text}\n"));
-            for m in messages {
-                if m.role == "system" {
-                    continue;
-                }
-                out.push_str(&format!("{}: {}\n", m.role, m.content));
+            for (i, m) in recent.iter().enumerate() {
+                let max_len = if i == last_idx { 1600 } else { 700 };
+                let body = truncate_chars(&m.content, max_len);
+                out.push_str(&format!("{}: {body}\n", m.role));
             }
             out.push_str("Assistant: ");
         }

@@ -9,8 +9,8 @@ use safetensors::{Dtype, SafeTensors};
 use serde::{Deserialize, Serialize};
 
 use crate::engine::cpu_fallback::{
-    bf16_to_f32, f16_to_f32, matvec_bf16, matvec_f16, matvec_f32, rmsnorm, rope_inplace,
-    rope_interleaved_inplace, softmax_inplace, swiglu,
+    axpy_f32, bf16_to_f32, dot_f32, f16_to_f32, matvec_bf16, matvec_f16, matvec_f32, rmsnorm,
+    rope_inplace, rope_interleaved_inplace, softmax_inplace, swiglu,
 };
 use crate::engine::ffi::{GpuBackend, StreamHandle, VramBuffer};
 use crate::engine::kv_cache::PagedKvCache;
@@ -969,32 +969,51 @@ where
 
                 kv_cache.append(layer, pos, &k, &v);
 
-                // Grouped-Query Attention (GQA)
+                // Grouped-Query Attention (GQA) — AVX2+FMA SIMD + head-parallel for long context
                 let inv_sqrt_d = 1.0_f32 / (head_dim as f32).sqrt();
                 att_out.fill(0.0);
-                for h in 0..n_heads {
-                    let q_head = &q[h * head_dim..(h + 1) * head_dim];
-                    let kv_h = h / kv_mul;
-                    let kv_off = kv_h * head_dim;
-
-                    for t in 0..=pos {
-                        let (k_t, _) = kv_cache.get(layer, t);
-                        let k_head = &k_t[kv_off..kv_off + head_dim];
-                        let mut dot = 0.0_f32;
-                        for d in 0..head_dim {
-                            dot += q_head[d] * k_head[d];
+                if pos >= 128 && n_heads >= 4 {
+                    let q_ref = &q;
+                    let kv_ref = &kv_cache;
+                    std::thread::scope(|s| {
+                        for (h, out_head) in att_out.chunks_mut(head_dim).enumerate().take(n_heads) {
+                            s.spawn(move || {
+                                let q_head = &q_ref[h * head_dim..(h + 1) * head_dim];
+                                let kv_h = h / kv_mul;
+                                let kv_off = kv_h * head_dim;
+                                let mut local_scores = vec![0.0_f32; pos + 1];
+                                for t in 0..=pos {
+                                    let (k_t, _) = kv_ref.get(layer, t);
+                                    let k_head = &k_t[kv_off..kv_off + head_dim];
+                                    local_scores[t] = dot_f32(q_head, k_head) * inv_sqrt_d;
+                                }
+                                softmax_inplace(&mut local_scores);
+                                for (t, &w) in local_scores.iter().enumerate() {
+                                    let (_, v_t) = kv_ref.get(layer, t);
+                                    let v_head = &v_t[kv_off..kv_off + head_dim];
+                                    axpy_f32(out_head, v_head, w);
+                                }
+                            });
                         }
-                        scores[t] = dot * inv_sqrt_d;
-                    }
-                    softmax_inplace(&mut scores[..=pos]);
+                    });
+                } else {
+                    for h in 0..n_heads {
+                        let q_head = &q[h * head_dim..(h + 1) * head_dim];
+                        let kv_h = h / kv_mul;
+                        let kv_off = kv_h * head_dim;
 
-                    let out_head = &mut att_out[h * head_dim..(h + 1) * head_dim];
-                    for t in 0..=pos {
-                        let (_, v_t) = kv_cache.get(layer, t);
-                        let v_head = &v_t[kv_off..kv_off + head_dim];
-                        let w = scores[t];
-                        for d in 0..head_dim {
-                            out_head[d] += w * v_head[d];
+                        for t in 0..=pos {
+                            let (k_t, _) = kv_cache.get(layer, t);
+                            let k_head = &k_t[kv_off..kv_off + head_dim];
+                            scores[t] = dot_f32(q_head, k_head) * inv_sqrt_d;
+                        }
+                        softmax_inplace(&mut scores[..=pos]);
+
+                        let out_head = &mut att_out[h * head_dim..(h + 1) * head_dim];
+                        for t in 0..=pos {
+                            let (_, v_t) = kv_cache.get(layer, t);
+                            let v_head = &v_t[kv_off..kv_off + head_dim];
+                            axpy_f32(out_head, v_head, scores[t]);
                         }
                     }
                 }
@@ -1147,17 +1166,33 @@ where
     };
 
     let t_start = Instant::now();
-    // 1. Prefill prompt tokens (skipping cached prefix tokens!).
+    // 1. Prefill prompt tokens (skipping cached prefix tokens!) with live progress logging.
     let last_prompt_idx = prompt_ids.len() - 1;
+    let total_compute = prompt_ids.len().saturating_sub(prefix_hit);
     let mut next_token = 0u32;
     println!(
         "[PREFILL] prompt={} tok | prefix_cache_hit={} tok | compute={} tok",
         prompt_ids.len(),
         prefix_hit,
-        prompt_ids.len().saturating_sub(prefix_hit)
+        total_compute
     );
-    for (pos, &tok) in prompt_ids.iter().enumerate().skip(prefix_hit) {
+    let _ = std::io::Write::flush(&mut std::io::stdout());
+    for (step_i, (pos, &tok)) in prompt_ids.iter().enumerate().skip(prefix_hit).enumerate() {
         next_token = forward_one(tok, pos, pos == last_prompt_idx)?;
+        let done = step_i + 1;
+        if total_compute >= 200 && (done % 250 == 0 || done == total_compute) {
+            let secs = t_start.elapsed().as_secs_f32().max(0.001);
+            let tps = done as f32 / secs;
+            let rem_secs = ((total_compute - done) as f32 / tps.max(0.01)) as u64;
+            println!(
+                "[PREFILL] {done}/{total_compute} tok ({:.1}%) • {:.1} tok/s • ETA {}m {:02}s",
+                (done as f32 / total_compute as f32) * 100.0,
+                tps,
+                rem_secs / 60,
+                rem_secs % 60
+            );
+            let _ = std::io::Write::flush(&mut std::io::stdout());
+        }
     }
 
     // 2. Autoregressive decode loop with real-time UTF-8 delta streaming.
