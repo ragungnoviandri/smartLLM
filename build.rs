@@ -29,12 +29,33 @@ fn main() {
     }
 }
 
+fn detect_cuda_path() -> PathBuf {
+    if let Ok(p) = env::var("CUDA_PATH") {
+        let pb = PathBuf::from(p);
+        if pb.is_dir() {
+            return pb;
+        }
+    }
+    if cfg!(target_os = "windows") {
+        let root = Path::new(r"C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA");
+        if let Ok(entries) = fs::read_dir(root) {
+            let mut versions: Vec<PathBuf> = entries
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.join("bin/nvcc.exe").is_file())
+                .collect();
+            versions.sort();
+            if let Some(latest) = versions.pop() {
+                return latest;
+            }
+        }
+    }
+    PathBuf::from("/usr/local/cuda")
+}
+
 fn compile_cuda_bridge() {
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR not set"));
-    let cuda_path = env::var("CUDA_PATH")
-        .ok()
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/usr/local/cuda"));
+    let cuda_path = detect_cuda_path();
 
     let nvcc = if cfg!(target_os = "windows") {
         let cand = cuda_path.join("bin/nvcc.exe");
@@ -61,8 +82,14 @@ fn compile_cuda_bridge() {
         } else {
             format!("{stem}.o")
         });
-        let status = Command::new(&nvcc)
-            .args(["-c", "-O3", "-Icuda/include", src, "-o"])
+        let mut cmd = Command::new(&nvcc);
+        cmd.args(["-c", "-O3", "-Icuda/include"]);
+        if cfg!(target_os = "windows") {
+            cmd.args(["-allow-unsupported-compiler", "-Xcompiler", "/MD"]);
+        }
+        let status = cmd
+            .arg(src)
+            .arg("-o")
             .arg(&obj)
             .status()
             .expect("failed to invoke nvcc — ensure NVIDIA CUDA Toolkit is installed");

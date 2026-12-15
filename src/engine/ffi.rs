@@ -1,6 +1,11 @@
+#[cfg(not(all(feature = "cuda", not(feature = "cpu-mock"))))]
 use std::alloc::{alloc_zeroed, dealloc, Layout};
-use std::ptr::{self, NonNull};
+#[cfg(not(all(feature = "cuda", not(feature = "cpu-mock"))))]
+use std::ptr;
+use std::ptr::NonNull;
+#[cfg(not(all(feature = "cuda", not(feature = "cpu-mock"))))]
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(not(all(feature = "cuda", not(feature = "cpu-mock"))))]
 use std::sync::Arc;
 
 use crate::memory::{MemoryError, MIN_ALIGNMENT_BYTES};
@@ -112,6 +117,13 @@ mod sys {
             bytes: usize,
             stream: *mut c_void,
         ) -> c_int;
+        pub fn ss_memcpy_d2h(
+            dst_host: *mut c_void,
+            src_vram: *const c_void,
+            bytes: usize,
+            stream: *mut c_void,
+        ) -> c_int;
+        pub fn ss_cuda_device_count(out_count: *mut c_int) -> c_int;
         pub fn ss_gemm_f32(
             d_a: *const f32,
             d_b: *const f32,
@@ -119,6 +131,22 @@ mod sys {
             m: c_int,
             n: c_int,
             k: c_int,
+            stream: *mut c_void,
+        ) -> c_int;
+        pub fn ss_matvec_bf16(
+            d_w: *const u16,
+            d_x: *const f32,
+            d_out: *mut f32,
+            out_dim: c_int,
+            in_dim: c_int,
+            stream: *mut c_void,
+        ) -> c_int;
+        pub fn ss_matvec_f16(
+            d_w: *const u16,
+            d_x: *const f32,
+            d_out: *mut f32,
+            out_dim: c_int,
+            in_dim: c_int,
             stream: *mut c_void,
         ) -> c_int;
     }
@@ -135,6 +163,24 @@ impl GpuBackend {
 
     pub fn is_mock() -> bool {
         !cfg!(all(feature = "cuda", not(feature = "cpu-mock")))
+    }
+
+    /// Returns the number of CUDA-capable GPUs detected at runtime (0 in `cpu-mock` builds).
+    pub fn cuda_device_count() -> usize {
+        #[cfg(all(feature = "cuda", not(feature = "cpu-mock")))]
+        {
+            let mut count: std::ffi::c_int = 0;
+            let rc = unsafe { sys::ss_cuda_device_count(&mut count) };
+            if rc == sys::SS_OK && count > 0 {
+                count as usize
+            } else {
+                0
+            }
+        }
+        #[cfg(not(all(feature = "cuda", not(feature = "cpu-mock"))))]
+        {
+            0
+        }
     }
 
     /// Allocates a 128-byte aligned VRAM buffer at startup.
@@ -314,6 +360,121 @@ impl GpuBackend {
             let _ = stream;
             ptr::copy_nonoverlapping(src_host, dst_vram, bytes);
             Ok(())
+        }
+    }
+
+    /// Copies `bytes` from VRAM (`src_vram`) back to host memory (`dst_host`) and synchronizes `stream`.
+    ///
+    /// # Safety
+    /// Both pointers must be valid for at least `bytes`.
+    pub unsafe fn memcpy_d2h(
+        &self,
+        dst_host: *mut u8,
+        src_vram: *const u8,
+        bytes: usize,
+        stream: &StreamHandle,
+    ) -> Result<(), MemoryError> {
+        #[cfg(all(feature = "cuda", not(feature = "cpu-mock")))]
+        {
+            let rc = sys::ss_memcpy_d2h(
+                dst_host as *mut std::ffi::c_void,
+                src_vram as *const std::ffi::c_void,
+                bytes,
+                stream.raw,
+            );
+            if rc != sys::SS_OK {
+                return Err(MemoryError::InvalidPoolConfig(format!(
+                    "ss_memcpy_d2h failed (code={rc})"
+                )));
+            }
+            Ok(())
+        }
+
+        #[cfg(not(all(feature = "cuda", not(feature = "cpu-mock"))))]
+        {
+            let _ = stream;
+            ptr::copy_nonoverlapping(src_vram, dst_host, bytes);
+            Ok(())
+        }
+    }
+
+    /// Warp-parallel BF16 matrix-vector multiply on GPU (`d_out[out_dim] = W[out_dim x in_dim] * d_x`).
+    ///
+    /// # Safety
+    /// Device pointers must be valid for the specified dimensions.
+    pub unsafe fn matvec_bf16(
+        &self,
+        d_w: *const u16,
+        d_x: *const f32,
+        d_out: *mut f32,
+        out_dim: usize,
+        in_dim: usize,
+        stream: &StreamHandle,
+    ) -> Result<(), MemoryError> {
+        #[cfg(all(feature = "cuda", not(feature = "cpu-mock")))]
+        {
+            let rc = sys::ss_matvec_bf16(
+                d_w,
+                d_x,
+                d_out,
+                out_dim as i32,
+                in_dim as i32,
+                stream.raw,
+            );
+            if rc != sys::SS_OK {
+                return Err(MemoryError::InvalidPoolConfig(format!(
+                    "ss_matvec_bf16 failed (code={rc})"
+                )));
+            }
+            Ok(())
+        }
+
+        #[cfg(not(all(feature = "cuda", not(feature = "cpu-mock"))))]
+        {
+            let _ = (d_w, d_x, d_out, out_dim, in_dim, stream);
+            Err(MemoryError::InvalidPoolConfig(
+                "CUDA matvec_bf16 tidak tersedia di build cpu-mock".to_string(),
+            ))
+        }
+    }
+
+    /// Warp-parallel FP16 matrix-vector multiply on GPU (`d_out[out_dim] = W[out_dim x in_dim] * d_x`).
+    ///
+    /// # Safety
+    /// Device pointers must be valid for the specified dimensions.
+    pub unsafe fn matvec_f16(
+        &self,
+        d_w: *const u16,
+        d_x: *const f32,
+        d_out: *mut f32,
+        out_dim: usize,
+        in_dim: usize,
+        stream: &StreamHandle,
+    ) -> Result<(), MemoryError> {
+        #[cfg(all(feature = "cuda", not(feature = "cpu-mock")))]
+        {
+            let rc = sys::ss_matvec_f16(
+                d_w,
+                d_x,
+                d_out,
+                out_dim as i32,
+                in_dim as i32,
+                stream.raw,
+            );
+            if rc != sys::SS_OK {
+                return Err(MemoryError::InvalidPoolConfig(format!(
+                    "ss_matvec_f16 failed (code={rc})"
+                )));
+            }
+            Ok(())
+        }
+
+        #[cfg(not(all(feature = "cuda", not(feature = "cpu-mock"))))]
+        {
+            let _ = (d_w, d_x, d_out, out_dim, in_dim, stream);
+            Err(MemoryError::InvalidPoolConfig(
+                "CUDA matvec_f16 tidak tersedia di build cpu-mock".to_string(),
+            ))
         }
     }
 

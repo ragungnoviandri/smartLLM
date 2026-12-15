@@ -375,7 +375,10 @@ def cmd_shard_hf(args: argparse.Namespace) -> int:
     shards = []
     # Pack shards into per-layer files: layer_XX_core.safetensors and layer_XX_experts.safetensors.
     file_buckets = defaultdict(list)
-    for key, items in sorted(grouped_tensors.items()):
+    for key, items in sorted(
+        grouped_tensors.items(),
+        key=lambda kv: (kv[0][0], -1 if kv[0][1] is None else kv[0][1], kv[0][2]),
+    ):
         layer_id, expert_id, kind = key
         if kind == "routed_expert":
             out_file = f"layer_{layer_id:02d}_experts.safetensors"

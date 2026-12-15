@@ -9,6 +9,8 @@ use std::sync::Arc;
 use eframe::egui;
 use serde::{Deserialize, Serialize};
 
+use crate::engine::model_runner::ComputeBackend;
+
 use self::app::SmartLlmGuiApp;
 
 /// Persisted window geometry (position & inner size) restored across app launches.
@@ -74,6 +76,8 @@ pub struct AppSettings {
     pub server_port: u16,
     pub vram_budget_gb: f32,
     pub ram_budget_gb: f32,
+    pub compute_backend: ComputeBackend,
+    pub auto_start_server: bool,
 }
 
 impl Default for AppSettings {
@@ -93,6 +97,8 @@ impl Default for AppSettings {
             server_port: 8080,
             vram_budget_gb: 7.5,
             ram_budget_gb: 12.0,
+            compute_backend: ComputeBackend::Auto,
+            auto_start_server: false,
         }
     }
 }

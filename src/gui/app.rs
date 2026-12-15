@@ -90,6 +90,50 @@ struct ChatMessage {
     meta: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum CatalogSizeFilter {
+    #[default]
+    All,
+    Under2Gb,
+    Under8Gb,
+    Under20Gb,
+    Over20Gb,
+}
+
+impl CatalogSizeFilter {
+    fn label(self) -> &'static str {
+        match self {
+            Self::All => "Semua Ukuran",
+            Self::Under2Gb => "≤ 2 GB (Super Ringan)",
+            Self::Under8Gb => "≤ 8 GB (Muat 8 GB VRAM)",
+            Self::Under20Gb => "≤ 20 GB (Hybrid RAM)",
+            Self::Over20Gb => "> 20 GB (Model Besar)",
+        }
+    }
+
+    fn matches(self, size_gb: f64) -> bool {
+        if self == Self::All {
+            return true;
+        }
+        if size_gb <= 0.0 {
+            return false;
+        }
+        match self {
+            Self::All => true,
+            Self::Under2Gb => size_gb <= 2.0,
+            Self::Under8Gb => size_gb <= 8.0,
+            Self::Under20Gb => size_gb <= 20.0,
+            Self::Over20Gb => size_gb > 20.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+enum ChatStreamEvent {
+    Token(String),
+    Done(Result<crate::engine::model_runner::GenerationResult, String>),
+}
+
 #[derive(Debug, Clone, Copy)]
 enum TrayCommand {
     ShownFromTray,
@@ -200,6 +244,18 @@ struct ActiveDownload {
     repo: String,
     progress: DownloadProgress,
     cancel: Arc<AtomicBool>,
+    started_at: Instant,
+}
+
+fn format_elapsed(secs: u64) -> String {
+    let h = secs / 3600;
+    let m = (secs % 3600) / 60;
+    let s = secs % 60;
+    if h > 0 {
+        format!("{h:02}:{m:02}:{s:02}")
+    } else {
+        format!("{m:02}:{s:02}")
+    }
 }
 
 struct TrayStatusItems {
@@ -233,11 +289,15 @@ pub struct SmartLlmGuiApp {
     store: Option<Tier3ShardStore>,
     pool: Option<PinnedPool>,
     logs: Vec<String>,
+    server_logs: Vec<String>,
+    server_log_tx: mpsc::Sender<String>,
+    server_log_rx: mpsc::Receiver<String>,
 
     active_tab: ActiveTab,
     catalog_models: Vec<CatalogModel>,
     download_root_dir: String,
     hf_search_query: String,
+    catalog_size_filter: CatalogSizeFilter,
     hf_search_busy: bool,
     hf_search_results: Vec<HfSearchItem>,
     hf_search_status: Option<(String, bool)>,
@@ -255,6 +315,8 @@ pub struct SmartLlmGuiApp {
     server_port: u16,
     vram_budget_gb: f32,
     ram_budget_gb: f32,
+    compute_backend: crate::engine::model_runner::ComputeBackend,
+    auto_start_server: bool,
     server_child: Option<std::process::Child>,
 
     chat_messages: Vec<ChatMessage>,
@@ -263,8 +325,9 @@ pub struct SmartLlmGuiApp {
     chat_temperature: f32,
     last_tok_per_sec: f32,
     chat_busy: bool,
-    chat_tx: mpsc::Sender<Result<crate::engine::model_runner::GenerationResult, String>>,
-    chat_rx: mpsc::Receiver<Result<crate::engine::model_runner::GenerationResult, String>>,
+    chat_cancel: Arc<AtomicBool>,
+    chat_tx: mpsc::Sender<ChatStreamEvent>,
+    chat_rx: mpsc::Receiver<ChatStreamEvent>,
 }
 
 impl SmartLlmGuiApp {
@@ -300,6 +363,7 @@ impl SmartLlmGuiApp {
 
         let (catalog_tx, catalog_rx) = mpsc::channel();
         let (chat_tx, chat_rx) = mpsc::channel();
+        let (server_log_tx, server_log_rx) = mpsc::channel();
         let catalog_models =
             match catalog::load_catalog(Some(Path::new("catalog/models_catalog.json"))) {
                 Ok(cat) => cat.models,
@@ -342,6 +406,7 @@ impl SmartLlmGuiApp {
             catalog_models,
             download_root_dir: settings.download_root_dir,
             hf_search_query: settings.hf_search_query,
+            catalog_size_filter: CatalogSizeFilter::All,
             hf_search_busy: false,
             hf_search_results: Vec::new(),
             hf_search_status: None,
@@ -359,7 +424,15 @@ impl SmartLlmGuiApp {
             server_port: settings.server_port,
             vram_budget_gb: settings.vram_budget_gb,
             ram_budget_gb: settings.ram_budget_gb,
+            compute_backend: settings.compute_backend,
+            auto_start_server: settings.auto_start_server,
             server_child: None,
+            server_logs: vec![format!(
+                "[{}] API Server belum aktif. Klik 'Start Server' di atas untuk melihat log live.",
+                short_timestamp()
+            )],
+            server_log_tx,
+            server_log_rx,
             chat_messages: vec![ChatMessage {
                 is_user: false,
                 content: "Halo! Muat model nyata (misalnya SmolLM2-135M-Instruct dari Library Lokal) lalu kirim pesan di bawah untuk inferensi AI nyata (atau gunakan Dummy MoE untuk simulasi cache).".to_string(),
@@ -370,6 +443,7 @@ impl SmartLlmGuiApp {
             chat_temperature: 0.7,
             last_tok_per_sec: 0.0,
             chat_busy: false,
+            chat_cancel: Arc::new(AtomicBool::new(false)),
             chat_tx,
             chat_rx,
         };
@@ -388,6 +462,9 @@ impl SmartLlmGuiApp {
             app.pending_hide_on_start = false;
         }
 
+        if app.auto_start_server {
+            app.start_server();
+        }
         app
     }
 
@@ -591,6 +668,8 @@ impl SmartLlmGuiApp {
             server_port: self.server_port,
             vram_budget_gb: self.vram_budget_gb,
             ram_budget_gb: self.ram_budget_gb,
+            compute_backend: self.compute_backend,
+            auto_start_server: self.auto_start_server,
         });
     }
 
@@ -624,16 +703,28 @@ impl SmartLlmGuiApp {
             .unwrap_or_else(|| PathBuf::from(exe_name));
 
         let mut cmd = std::process::Command::new(&server_exe);
+        let backend_arg = match self.compute_backend {
+            crate::engine::model_runner::ComputeBackend::Auto => "auto",
+            crate::engine::model_runner::ComputeBackend::Cuda => "cuda",
+            crate::engine::model_runner::ComputeBackend::Hybrid => "hybrid",
+            crate::engine::model_runner::ComputeBackend::CpuOnly => "cpu",
+        };
         cmd.arg("--serve")
             .arg("--port")
             .arg(self.server_port.to_string())
             .arg("--vram-gb")
             .arg(format!("{:.1}", self.vram_budget_gb))
             .arg("--ram-gb")
-            .arg(format!("{:.1}", self.ram_budget_gb));
+            .arg(format!("{:.1}", self.ram_budget_gb))
+            .arg("--backend")
+            .arg(backend_arg)
+            .arg("--models-dir")
+            .arg(self.download_root_dir.trim());
         if Path::new(self.manifest_input.trim()).is_file() {
             cmd.arg("--manifest").arg(self.manifest_input.trim());
         }
+        cmd.stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
         #[cfg(target_os = "windows")]
         {
             use std::os::windows::process::CommandExt;
@@ -641,7 +732,37 @@ impl SmartLlmGuiApp {
         }
 
         match cmd.spawn() {
-            Ok(child) => {
+            Ok(mut child) => {
+                if let Some(stdout) = child.stdout.take() {
+                    let tx = self.server_log_tx.clone();
+                    let ctx_slot = Arc::clone(&self.egui_ctx_slot);
+                    std::thread::spawn(move || {
+                        use std::io::{BufRead, BufReader};
+                        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                            let _ = tx.send(format!("[{}] {line}", short_timestamp()));
+                            if let Ok(g) = ctx_slot.lock() {
+                                if let Some(c) = g.as_ref() {
+                                    c.request_repaint();
+                                }
+                            }
+                        }
+                    });
+                }
+                if let Some(stderr) = child.stderr.take() {
+                    let tx = self.server_log_tx.clone();
+                    let ctx_slot = Arc::clone(&self.egui_ctx_slot);
+                    std::thread::spawn(move || {
+                        use std::io::{BufRead, BufReader};
+                        for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+                            let _ = tx.send(format!("[{}] [ERR] {line}", short_timestamp()));
+                            if let Ok(g) = ctx_slot.lock() {
+                                if let Some(c) = g.as_ref() {
+                                    c.request_repaint();
+                                }
+                            }
+                        }
+                    });
+                }
                 self.server_child = Some(child);
                 let msg = format!(
                     "API Server aktif di http://127.0.0.1:{} (VRAM {:.1} GB • RAM {:.1} GB).",
@@ -651,10 +772,7 @@ impl SmartLlmGuiApp {
                 self.push_log(msg);
             }
             Err(err) => {
-                let msg = format!(
-                    "Gagal menjalankan '{}': {err}",
-                    server_exe.display()
-                );
+                let msg = format!("Gagal menjalankan '{}': {err}", server_exe.display());
                 self.set_catalog_status(msg.clone(), true);
                 self.push_log(msg);
             }
@@ -701,7 +819,10 @@ impl SmartLlmGuiApp {
             Ok(store) => {
                 let max_bytes = usize::try_from(store.manifest().max_shard_bytes())
                     .unwrap_or(MIN_ALIGNMENT_BYTES);
-                let slot_size = round_up_alignment(max_bytes, MIN_ALIGNMENT_BYTES);
+                // Cap Tier 2 slab allocation to avoid Windows OOM abort on multi-GB shards
+                // (e.g., DeepSeek-Coder-V2-Lite 16B); real inference streams via zero-copy mmap + VRAM.
+                let max_slot_cap = 128 * 1024 * 1024; // 128 MB per slot (<= 512 MB for 4 slots)
+                let slot_size = round_up_alignment(max_bytes.min(max_slot_cap), MIN_ALIGNMENT_BYTES);
                 match PinnedPool::new(
                     PinnedPoolConfig {
                         num_slots: self.num_slots,
@@ -876,6 +997,7 @@ impl SmartLlmGuiApp {
                 ..Default::default()
             },
             cancel: Arc::clone(&cancel),
+            started_at: Instant::now(),
         });
         self.refresh_local_library();
         let msg = format!("Mulai download '{repo_id}' ke '{}'...", out_dir.display());
@@ -1060,15 +1182,43 @@ impl SmartLlmGuiApp {
                 return;
             }
             self.chat_busy = true;
+            self.chat_cancel.store(false, Ordering::Relaxed);
+            self.chat_messages.push(ChatMessage {
+                is_user: false,
+                content: String::new(),
+                meta: Some("Streaming...".to_string()),
+            });
             let max_tok = self.chat_max_tokens;
+            let temperature = self.chat_temperature;
+            let backend = self.compute_backend;
+            let vram_gb = self.vram_budget_gb;
             let tx = self.chat_tx.clone();
+            let cancel = Arc::clone(&self.chat_cancel);
+            let ctx_slot = Arc::clone(&self.egui_ctx_slot);
             std::thread::spawn(move || {
-                let res = crate::engine::model_runner::generate_reply_from_dir(
+                let res = crate::engine::model_runner::generate_reply_streaming(
                     &model_dir,
                     &prompt,
                     max_tok,
+                    temperature,
+                    backend,
+                    vram_gb,
+                    |chunk| {
+                        let _ = tx.send(ChatStreamEvent::Token(chunk.to_string()));
+                        if let Ok(guard) = ctx_slot.lock() {
+                            if let Some(ctx) = guard.as_ref() {
+                                ctx.request_repaint();
+                            }
+                        }
+                        !cancel.load(Ordering::Relaxed)
+                    },
                 );
-                let _ = tx.send(res);
+                let _ = tx.send(ChatStreamEvent::Done(res));
+                if let Ok(guard) = ctx_slot.lock() {
+                    if let Some(ctx) = guard.as_ref() {
+                        ctx.request_repaint();
+                    }
+                }
             });
             return;
         }
@@ -1169,12 +1319,14 @@ impl SmartLlmGuiApp {
                     ui.add(egui::Slider::new(&mut self.chat_max_tokens, 16..=512));
                     ui.separator();
                     ui.label("Temperature:");
-                    ui.add(
-                        egui::Slider::new(&mut self.chat_temperature, 0.0..=1.5).step_by(0.05),
-                    );
+                    ui.add(egui::Slider::new(&mut self.chat_temperature, 0.0..=1.5).step_by(0.05));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.button("Bersihkan Chat").clicked() {
                             self.chat_messages.clear();
+                        }
+                        if ui.button("Reset Parameter").clicked() {
+                            self.chat_max_tokens = 64;
+                            self.chat_temperature = 0.7;
                         }
                     });
                 });
@@ -1258,9 +1410,22 @@ impl SmartLlmGuiApp {
                 && ui.input(|i| i.key_pressed(egui::Key::Enter));
             if self.chat_busy {
                 ui.spinner();
-                ui.label("Berpikir...");
+                if ui
+                    .button(
+                        RichText::new("Stop")
+                            .strong()
+                            .color(Color32::from_rgb(248, 113, 113)),
+                    )
+                    .clicked()
+                {
+                    self.chat_cancel.store(true, Ordering::Relaxed);
+                }
             } else if ui
-                .button(RichText::new("Kirim").strong().color(Color32::from_rgb(34, 211, 238)))
+                .button(
+                    RichText::new("Kirim")
+                        .strong()
+                        .color(Color32::from_rgb(34, 211, 238)),
+                )
                 .clicked()
                 || enter
             {
@@ -1540,7 +1705,15 @@ impl SmartLlmGuiApp {
                         ui.add_space(4.0);
                         ui.separator();
                         let prog = &dl.progress;
-                        let speed_str = format_speed_bps(prog.speed_mbps * 1_048_576.0);
+                        let speed_bps = prog.speed_mbps * 1_048_576.0;
+                        let speed_str = format_speed_bps(speed_bps);
+                        let elapsed_str = format_elapsed(dl.started_at.elapsed().as_secs());
+                        let eta_str = if speed_bps > 1.0 && prog.total_bytes > prog.total_done {
+                            let rem_secs = ((prog.total_bytes - prog.total_done) as f64 / speed_bps) as u64;
+                            format!("ETA {}", format_elapsed(rem_secs))
+                        } else {
+                            "ETA --:--".to_string()
+                        };
                         ui.horizontal(|ui| {
                             ui.label(
                                 RichText::new(format!(
@@ -1557,9 +1730,11 @@ impl SmartLlmGuiApp {
                                         dl.cancel.store(true, Ordering::Relaxed);
                                     }
                                     ui.label(
-                                        RichText::new(&speed_str)
-                                            .monospace()
-                                            .color(Color32::from_rgb(74, 222, 128)),
+                                        RichText::new(format!(
+                                            "{speed_str}  |  {elapsed_str}  |  {eta_str}"
+                                        ))
+                                        .monospace()
+                                        .color(Color32::from_rgb(74, 222, 128)),
                                     );
                                 },
                             );
@@ -1830,30 +2005,53 @@ impl SmartLlmGuiApp {
             .show(ui, |ui| {
                 ui.label(RichText::new("Cari Langsung di Hugging Face Hub (Live)").strong());
                 ui.add_space(4.0);
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label("Kata kunci:");
                     let enter = ui
                         .add(
                             egui::TextEdit::singleline(&mut self.hf_search_query)
-                                .desired_width(260.0),
+                                .hint_text("Kosongkan = Top 10 Populer...")
+                                .desired_width(220.0),
                         )
                         .lost_focus()
                         && ui.input(|i| i.key_pressed(egui::Key::Enter));
                     ui.add_enabled_ui(!self.hf_search_busy, |ui| {
-                        if ui.button("Cari di Hugging Face").clicked() || enter {
+                        let btn_label = if self.hf_search_query.trim().is_empty() {
+                            "Top 10 Populer"
+                        } else {
+                            "Cari di Hugging Face"
+                        };
+                        if ui.button(btn_label).clicked() || enter {
                             let q = self.hf_search_query.trim().to_string();
-                            if !q.is_empty() {
-                                self.hf_search_busy = true;
-                                self.hf_search_status = Some((
-                                    format!("Mencari '{q}' di Hugging Face Hub..."),
-                                    false,
-                                ));
-                                self.persist_settings();
-                                self.push_log(format!("Mencari '{q}' di Hugging Face Hub..."));
-                                catalog::spawn_hf_search(q, 12, self.catalog_tx.clone());
-                            }
+                            let limit = if q.is_empty() { 10 } else { 15 };
+                            self.hf_search_busy = true;
+                            let status_msg = if q.is_empty() {
+                                "Mengambil Top 10 model populer di Hugging Face Hub...".to_string()
+                            } else {
+                                format!("Mencari '{q}' di Hugging Face Hub...")
+                            };
+                            self.hf_search_status = Some((status_msg.clone(), false));
+                            self.persist_settings();
+                            self.push_log(status_msg);
+                            catalog::spawn_hf_search(q, limit, self.catalog_tx.clone());
                         }
                     });
+                    ui.separator();
+                    ui.label("Filter Ukuran:");
+                    egui::ComboBox::from_id_salt("catalog_size_filter_combo")
+                        .selected_text(self.catalog_size_filter.label())
+                        .width(175.0)
+                        .show_ui(ui, |ui| {
+                            for opt in [
+                                CatalogSizeFilter::All,
+                                CatalogSizeFilter::Under2Gb,
+                                CatalogSizeFilter::Under8Gb,
+                                CatalogSizeFilter::Under20Gb,
+                                CatalogSizeFilter::Over20Gb,
+                            ] {
+                                ui.selectable_value(&mut self.catalog_size_filter, opt, opt.label());
+                            }
+                        });
                     if self.hf_search_busy {
                         ui.spinner();
                         ui.label("Mencari...");
@@ -1870,7 +2068,19 @@ impl SmartLlmGuiApp {
                     ui.label(RichText::new(msg).size(11.5).color(color));
                 }
 
-                let results = self.hf_search_results.clone();
+                let results: Vec<_> = self
+                    .hf_search_results
+                    .iter()
+                    .filter(|item| {
+                        let gb = if item.size_bf16_gb > 0.0 {
+                            item.size_bf16_gb
+                        } else {
+                            item.size_w4_gb
+                        };
+                        self.catalog_size_filter.matches(gb)
+                    })
+                    .cloned()
+                    .collect();
                 if !results.is_empty() {
                     ui.add_space(6.0);
                     for item in results {
@@ -2024,31 +2234,64 @@ impl eframe::App for SmartLlmGuiApp {
         }
 
         self.poll_catalog_events();
-        while let Ok(res) = self.chat_rx.try_recv() {
-            self.chat_busy = false;
-            match res {
-                Ok(gen) => {
-                    self.last_tok_per_sec = gen.tok_per_sec;
-                    let reply_txt = if gen.text.is_empty() {
-                        "(Model menghasilkan respons kosong)".to_string()
-                    } else {
-                        gen.text
-                    };
-                    self.chat_messages.push(ChatMessage {
-                        is_user: false,
-                        content: reply_txt,
-                        meta: Some(format!(
-                            "{} tok • {:.2} tok/s • {:.1}s",
-                            gen.tokens_generated, gen.tok_per_sec, gen.elapsed_secs
-                        )),
-                    });
+        while let Ok(line) = self.server_log_rx.try_recv() {
+            self.server_logs.push(line);
+            if self.server_logs.len() > 200 {
+                let excess = self.server_logs.len() - 200;
+                self.server_logs.drain(0..excess);
+            }
+        }
+        while let Ok(ev) = self.chat_rx.try_recv() {
+            match ev {
+                ChatStreamEvent::Token(chunk) => {
+                    if let Some(last) = self.chat_messages.last_mut() {
+                        if !last.is_user {
+                            last.content.push_str(&chunk);
+                        }
+                    }
                 }
-                Err(err) => {
-                    self.chat_messages.push(ChatMessage {
-                        is_user: false,
-                        content: format!("Error inferensi: {err}"),
-                        meta: Some("Error".to_string()),
-                    });
+                ChatStreamEvent::Done(res) => {
+                    self.chat_busy = false;
+                    match res {
+                        Ok(gen) => {
+                            self.last_tok_per_sec = gen.tok_per_sec;
+                            let reply_txt = if gen.text.is_empty() {
+                                "(Model menghasilkan respons kosong)".to_string()
+                            } else {
+                                gen.text
+                            };
+                            let meta = Some(format!(
+                                "{} tok • {:.2} tok/s • {:.1}s",
+                                gen.tokens_generated, gen.tok_per_sec, gen.elapsed_secs
+                            ));
+                            if let Some(last) = self.chat_messages.last_mut() {
+                                if !last.is_user {
+                                    last.content = reply_txt;
+                                    last.meta = meta;
+                                    continue;
+                                }
+                            }
+                            self.chat_messages.push(ChatMessage {
+                                is_user: false,
+                                content: reply_txt,
+                                meta,
+                            });
+                        }
+                        Err(err) => {
+                            if let Some(last) = self.chat_messages.last_mut() {
+                                if !last.is_user && last.content.is_empty() {
+                                    last.content = format!("Error inferensi: {err}");
+                                    last.meta = Some("Error".to_string());
+                                    continue;
+                                }
+                            }
+                            self.chat_messages.push(ChatMessage {
+                                is_user: false,
+                                content: format!("Error inferensi: {err}"),
+                                meta: Some("Error".to_string()),
+                            });
+                        }
+                    }
                 }
             }
         }
@@ -2322,7 +2565,6 @@ impl SmartLlmGuiApp {
     }
 
     fn draw_dashboard_tab(&mut self, ui: &mut egui::Ui) {
-        let snap = self.metrics.snapshot();
         let sys = self.sysmon.snapshot();
 
         // 0. Strip Monitor Resource Live (CPU • RAM • VRAM • Network)
@@ -2449,38 +2691,47 @@ impl SmartLlmGuiApp {
                 Color32::from_rgb(226, 232, 240),
             );
 
-            let hit_pct = snap.tier2_hit_rate() * 100.0;
+            let cuda_gpus = crate::engine::ffi::GpuBackend::cuda_device_count();
+            let perf_val = if self.last_tok_per_sec > 0.0 {
+                format!("{:.2} tok/s", self.last_tok_per_sec)
+            } else if cuda_gpus > 0 {
+                "CUDA Siap".to_string()
+            } else {
+                "CPU 24-Core".to_string()
+            };
+            let perf_sub = format!(
+                "Mode: {} • VRAM {:.1} GB",
+                self.compute_backend.label(),
+                self.vram_budget_gb
+            );
             draw_kpi_card(
                 &mut cols[1],
-                "2. Efisiensi Cache RAM (Hit-Rate)",
-                &format!("{hit_pct:.1}%"),
-                &format!(
-                    "{} ketemu di RAM • {} dari SSD ({} ganti slot)",
-                    snap.tier2_hits, snap.tier2_misses, snap.tier2_evictions
-                ),
+                "2. Performa & Compute",
+                &perf_val,
+                &perf_sub,
                 Color32::from_rgb(34, 211, 238),
             );
 
-            let (ssd_val, ssd_sub) = if let Some(store) = &self.store {
-                (
-                    format!(
-                        "{} / {} file dibuka",
-                        store.mapped_file_count(),
-                        store.total_referenced_files()
-                    ),
-                    "File lain tetap diam di SSD (hemat RAM)".to_string(),
-                )
+            let ready_count = self
+                .local_library
+                .iter()
+                .filter(|e| crate::engine::model_runner::is_runnable_hf_dir(&e.path))
+                .count();
+            let api_val = if self.is_server_running() {
+                format!("AKTIF :{} ({} model)", self.server_port, ready_count)
             } else {
-                (
-                    "0 file dibuka".to_string(),
-                    "Sistem hanya membuka file yang diperlukan".to_string(),
-                )
+                format!("OFF ({} model siap)", ready_count)
             };
+            let api_sub = format!(
+                "http://127.0.0.1:{}/v1  •  Autorun: {}",
+                self.server_port,
+                if self.auto_start_server { "ON" } else { "OFF" }
+            );
             draw_kpi_card(
                 &mut cols[2],
-                "3. Hemat Memori SSD (Lazy mmap)",
-                &ssd_val,
-                &ssd_sub,
+                "3. API Server & Library",
+                &api_val,
+                &api_sub,
                 Color32::from_rgb(165, 180, 252),
             );
         });
@@ -2531,6 +2782,18 @@ impl SmartLlmGuiApp {
                             self.stop_server();
                         }
                     });
+                    ui.separator();
+                    if ui
+                        .checkbox(&mut self.auto_start_server, "Autorun saat dibuka")
+                        .changed()
+                    {
+                        self.persist_settings();
+                        self.push_log(if self.auto_start_server {
+                            "Pengaturan disimpan: API Server akan otomatis berjalan saat aplikasi dibuka."
+                        } else {
+                            "Pengaturan disimpan: API Server tidak otomatis berjalan saat aplikasi dibuka."
+                        });
+                    }
                 });
                 ui.add_space(4.0);
                 ui.horizontal_wrapped(|ui| {
@@ -2565,83 +2828,140 @@ impl SmartLlmGuiApp {
 
         ui.add_space(6.0);
 
-        // 2. Panel Aksi Cepat (Alur 2 Langkah)
+        // 2. Panel Pengaturan Compute Backend (CUDA / CPU) & Preferensi
         egui::Frame::group(ui.style())
-                    .fill(Color32::from_rgb(15, 23, 42))
-                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(30, 41, 59)))
-                    .corner_radius(8.0)
-                    .inner_margin(10.0)
-                    .show(ui, |ui| {
-                        ui.label(RichText::new("Mulai Cepat (2 Langkah)").strong());
-                        ui.add_space(4.0);
-                        ui.horizontal_wrapped(|ui| {
+            .fill(Color32::from_rgb(15, 23, 42))
+            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(30, 41, 59)))
+            .corner_radius(8.0)
+            .inner_margin(10.0)
+            .show(ui, |ui| {
+                let cuda_compiled = !crate::engine::ffi::GpuBackend::is_mock();
+                let cuda_gpus = crate::engine::ffi::GpuBackend::cuda_device_count();
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new("Akselerasi Compute (CUDA GPU / CPU)")
+                            .strong()
+                            .color(Color32::from_rgb(248, 250, 252)),
+                    );
+                    let (badge_txt, badge_col) = if cuda_compiled && cuda_gpus > 0 {
+                        (
+                            format!("CUDA AKTIF ({cuda_gpus} GPU)"),
+                            Color32::from_rgb(34, 197, 94),
+                        )
+                    } else if cuda_compiled {
+                        (
+                            "CUDA BUILD (GPU tidak terdeteksi)".to_string(),
+                            Color32::from_rgb(250, 204, 21),
+                        )
+                    } else {
+                        (
+                            "CPU-MOCK BUILD (build -Cuda untuk aktifkan GPU)".to_string(),
+                            Color32::from_rgb(148, 163, 184),
+                        )
+                    };
+                    ui.label(RichText::new(format!("[{badge_txt}]")).size(11.5).strong().color(badge_col));
+                });
+
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("Mode Compute:").size(12.0));
+                    let mut changed = false;
+                    egui::ComboBox::from_id_salt("compute_backend_combo")
+                        .selected_text(self.compute_backend.label())
+                        .width(260.0)
+                        .show_ui(ui, |ui| {
+                            use crate::engine::model_runner::ComputeBackend;
+                            for opt in [
+                                ComputeBackend::Auto,
+                                ComputeBackend::Cuda,
+                                ComputeBackend::Hybrid,
+                                ComputeBackend::CpuOnly,
+                            ] {
+                                if ui
+                                    .selectable_value(&mut self.compute_backend, opt, opt.label())
+                                    .changed()
+                                {
+                                    changed = true;
+                                }
+                            }
+                        });
+                    if changed {
+                        self.persist_settings();
+                        self.push_log(format!(
+                            "Compute Backend diubah ke: {}",
+                            self.compute_backend.label()
+                        ));
+                    }
+
+                    ui.separator();
+                    if ui.button("Buka File Model...").clicked() {
+                        if let Some(path) = rfd::FileDialog::new()
+                            .add_filter("Shard Manifest", &["json"])
+                            .pick_file()
+                        {
+                            self.load_manifest_from_path(path);
+                        }
+                    }
+
+                    ui.separator();
+                    if ui
+                        .checkbox(
+                            &mut self.start_in_tray,
+                            "Buka langsung ke System Tray (Open to Tray)",
+                        )
+                        .changed()
+                    {
+                        self.persist_settings();
+                        self.push_log(if self.start_in_tray {
+                            "Pengaturan disimpan: aplikasi akan langsung masuk ke System Tray saat dibuka."
+                        } else {
+                            "Pengaturan disimpan: aplikasi akan langsung membuka jendela saat dibuka."
+                        });
+                    }
+                });
+
+                ui.add_space(4.0);
+                egui::CollapsingHeader::new(
+                    RichText::new("Alat Uji / Debug (Dummy MoE & Simulasi Cache)")
+                        .size(11.5)
+                        .color(Color32::from_rgb(148, 163, 184)),
+                )
+                .default_open(false)
+                .show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        if ui
+                            .button(
+                                RichText::new("1. Buat & Muat Model Uji (Dummy)")
+                                    .strong()
+                                    .color(Color32::from_rgb(34, 211, 238)),
+                            )
+                            .clicked()
+                        {
+                            self.generate_and_load_dummy();
+                        }
+                        ui.add_enabled_ui(self.store.is_some(), |ui| {
                             if ui
                                 .button(
-                                    RichText::new("1. Buat & Muat Model Uji (Dummy)")
+                                    RichText::new("2. Jalankan Simulasi 50 Token")
                                         .strong()
-                                        .color(Color32::from_rgb(34, 211, 238)),
+                                        .color(Color32::from_rgb(165, 180, 252)),
                                 )
                                 .clicked()
                             {
-                                self.generate_and_load_dummy();
+                                self.run_zipfian_sim(50);
                             }
-
-                            if ui.button("Buka File Model...").clicked() {
-                                if let Some(path) = rfd::FileDialog::new()
-                                    .add_filter("Shard Manifest", &["json"])
-                                    .pick_file()
-                                {
-                                    self.load_manifest_from_path(path);
+                            if ui.button("Reset Cache").clicked() {
+                                if let Some(pool) = &self.pool {
+                                    let _ = pool.reset();
+                                    self.metrics.reset();
+                                    self.sim_step = 0;
+                                    self.push_log("Cache RAM & statistik di-reset.");
                                 }
-                            }
-
-                            ui.separator();
-
-                            ui.add_enabled_ui(self.store.is_some(), |ui| {
-                                if ui
-                                    .button(
-                                        RichText::new("2. Jalankan Simulasi 50 Token")
-                                            .strong()
-                                            .color(Color32::from_rgb(165, 180, 252)),
-                                    )
-                                    .clicked()
-                                {
-                                    self.run_zipfian_sim(50);
-                                }
-                                if ui.button("Reset Cache").clicked() {
-                                    if let Some(pool) = &self.pool {
-                                        let _ = pool.reset();
-                                        self.metrics.reset();
-                                        self.sim_step = 0;
-                                        self.push_log("Cache RAM & statistik di-reset.");
-                                    }
-                                }
-                            });
-                            ui.separator();
-                            if ui
-                                .checkbox(
-                                    &mut self.start_in_tray,
-                                    "Buka langsung ke System Tray (Open to Tray)",
-                                )
-                                .changed()
-                            {
-                                self.persist_settings();
-                                self.push_log(if self.start_in_tray {
-                                    "Pengaturan disimpan: aplikasi akan langsung masuk ke System Tray saat dibuka."
-                                } else {
-                                    "Pengaturan disimpan: aplikasi akan langsung membuka jendela saat dibuka."
-                                });
                             }
                         });
-                        ui.add_space(3.0);
-                        ui.label(
-                            RichText::new(
-                                "Cara kerja: bagian model yang sering dipakai akan bertahan di Slot RAM (cepat), sedangkan yang jarang dipakai tetap di SSD.",
-                            )
-                            .size(11.5)
-                            .color(Color32::from_rgb(148, 163, 184)),
-                        );
                     });
+                });
+            });
 
         ui.add_space(8.0);
 
@@ -2884,17 +3204,47 @@ impl SmartLlmGuiApp {
             }
         });
 
-        egui::CollapsingHeader::new("Log Aktivitas")
+        egui::CollapsingHeader::new("Log Aktivitas & Log API Server (Live)")
             .default_open(true)
             .show(ui, |ui| {
-                egui::ScrollArea::vertical()
-                    .max_height(110.0)
-                    .stick_to_bottom(true)
-                    .show(ui, |ui| {
-                        for line in &self.logs {
-                            ui.monospace(line);
+                ui.columns(2, |cols| {
+                    cols[0].label(
+                        RichText::new("Log Aktivitas GUI")
+                            .size(11.5)
+                            .strong()
+                            .color(Color32::from_rgb(148, 163, 184)),
+                    );
+                    egui::ScrollArea::vertical()
+                        .id_salt("gui_activity_log_scroll")
+                        .max_height(120.0)
+                        .stick_to_bottom(true)
+                        .show(&mut cols[0], |ui| {
+                            for line in &self.logs {
+                                ui.monospace(line);
+                            }
+                        });
+
+                    cols[1].horizontal(|ui| {
+                        ui.label(
+                            RichText::new("Log API Server (Live)")
+                                .size(11.5)
+                                .strong()
+                                .color(Color32::from_rgb(34, 211, 238)),
+                        );
+                        if ui.small_button("Bersihkan").clicked() {
+                            self.server_logs.clear();
                         }
                     });
+                    egui::ScrollArea::vertical()
+                        .id_salt("api_server_log_scroll")
+                        .max_height(120.0)
+                        .stick_to_bottom(true)
+                        .show(&mut cols[1], |ui| {
+                            for line in &self.server_logs {
+                                ui.monospace(line);
+                            }
+                        });
+                });
             });
     }
 }

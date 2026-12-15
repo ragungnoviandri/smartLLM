@@ -300,6 +300,123 @@ impl BpeTokenizer {
     }
 }
 
+/// A single conversation turn for multi-turn ChatML formatting.
+#[derive(Debug, Clone)]
+pub struct ChatTurn {
+    pub role: String,
+    pub content: String,
+}
+
+/// A parsed `<tool_call>{"name": ..., "arguments": ...}</tool_call>` invocation from model output.
+#[derive(Debug, Clone)]
+pub struct ParsedToolCall {
+    pub id: String,
+    pub name: String,
+    pub arguments: String,
+}
+
+/// Extracts `<tool_call>...</tool_call>` blocks from model output and returns
+/// `(remaining_text, tool_calls)`.
+pub fn parse_tool_calls(raw: &str) -> (String, Vec<ParsedToolCall>) {
+    let mut calls = Vec::new();
+    let mut cleaned = String::new();
+    let mut rest = raw;
+    let mut idx = 1usize;
+
+    while let Some(start) = rest.find("<tool_call>") {
+        cleaned.push_str(&rest[..start]);
+        let after_start = &rest[start + "<tool_call>".len()..];
+        let Some(end) = after_start.find("</tool_call>") else {
+            cleaned.push_str(&rest[start..]);
+            rest = "";
+            break;
+        };
+        let inner = after_start[..end].trim();
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(inner) {
+            if let Some(name) = v.get("name").and_then(|n| n.as_str()) {
+                let args_val = v
+                    .get("arguments")
+                    .cloned()
+                    .unwrap_or_else(|| serde_json::json!({}));
+                let args_str = if let Some(s) = args_val.as_str() {
+                    s.to_string()
+                } else {
+                    args_val.to_string()
+                };
+                calls.push(ParsedToolCall {
+                    id: format!("call_smartllm_{idx}"),
+                    name: name.to_string(),
+                    arguments: args_str,
+                });
+                idx += 1;
+            }
+        }
+        rest = &after_start[end + "</tool_call>".len()..];
+    }
+    cleaned.push_str(rest);
+    (cleaned.trim().to_string(), calls)
+}
+
+impl BpeTokenizer {
+    /// Formats a multi-turn OpenAI `messages` list (plus optional `tools` JSON) into ChatML.
+    pub fn format_chat_messages(&self, messages: &[ChatTurn], tools_json: Option<&str>) -> String {
+        let uses_chatml = self.added_tokens.contains_key("<|im_start|>")
+            && self.added_tokens.contains_key("<|im_end|>");
+
+        let mut system_parts = Vec::new();
+        for m in messages {
+            if m.role == "system" && !m.content.trim().is_empty() {
+                system_parts.push(m.content.trim().to_string());
+            }
+        }
+        if system_parts.is_empty() {
+            system_parts.push("You are a helpful AI assistant.".to_string());
+        }
+        if let Some(tools) = tools_json {
+            if !tools.trim().is_empty() {
+                system_parts.push(format!(
+                    "# Tools\nYou may call one or more functions to assist with the user query.\n\
+                     You are provided with function signatures within <tools></tools> XML tags:\n\
+                     <tools>\n{tools}\n</tools>\n\
+                     For each function call, return a json object with function name and arguments within \
+                     <tool_call></tool_call> XML tags:\n\
+                     <tool_call>\n{{\"name\": \"<function-name>\", \"arguments\": <args-json-object>}}\n</tool_call>"
+                ));
+            }
+        }
+        let system_text = system_parts.join("\n\n");
+
+        let mut out = String::new();
+        if uses_chatml {
+            out.push_str(&format!("<|im_start|>system\n{system_text}<|im_end|>\n"));
+            for m in messages {
+                if m.role == "system" {
+                    continue;
+                }
+                if m.role == "tool" {
+                    out.push_str(&format!(
+                        "<|im_start|>user\n<tool_response>\n{}\n</tool_response><|im_end|>\n",
+                        m.content
+                    ));
+                } else {
+                    out.push_str(&format!("<|im_start|>{}\n{}<|im_end|>\n", m.role, m.content));
+                }
+            }
+            out.push_str("<|im_start|>assistant\n");
+        } else {
+            out.push_str(&format!("System: {system_text}\n"));
+            for m in messages {
+                if m.role == "system" {
+                    continue;
+                }
+                out.push_str(&format!("{}: {}\n", m.role, m.content));
+            }
+            out.push_str("Assistant: ");
+        }
+        out
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

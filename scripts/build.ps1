@@ -3,7 +3,8 @@ param(
     [string]$Bump = "build",
     [ValidateSet("gui", "cli", "all")]
     [string]$Target = "all",
-    [switch]$Release
+    [switch]$Release,
+    [switch]$Cuda
 )
 
 $ErrorActionPreference = "Stop"
@@ -67,6 +68,18 @@ try {
 
     $cargoArgs = @("build", "--offline")
     if ($Release) { $cargoArgs += "--release" }
+    if ($Cuda) {
+        if (-not $env:CUDA_PATH -or -not (Test-Path "$env:CUDA_PATH\bin\nvcc.exe")) {
+            $cudaDir = Get-ChildItem "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA" -Directory -ErrorAction SilentlyContinue |
+                Sort-Object Name -Descending | Select-Object -First 1
+            if ($cudaDir) {
+                $env:CUDA_PATH = $cudaDir.FullName
+                $env:PATH = "$($cudaDir.FullName)\bin;$env:PATH"
+                Write-Host "CUDA Toolkit terdeteksi: $($cudaDir.FullName)" -ForegroundColor Yellow
+            }
+        }
+        $cargoArgs += @("--no-default-features", "--features", "cuda,gui")
+    }
     switch ($Target) {
         "gui" { $cargoArgs += @("--bin", "smartllm-gui") }
         "cli" { $cargoArgs += @("--bin", "smart_llm") }

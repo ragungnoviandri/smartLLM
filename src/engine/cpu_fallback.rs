@@ -68,6 +68,30 @@ pub fn rope_inplace(
     }
 }
 
+/// Interleaved Rotary Position Embedding (adjacent pairs `(x[2i], x[2i+1])` used by DeepSeek-V2 MLA).
+pub fn rope_interleaved_inplace(
+    vec: &mut [f32],
+    pos: usize,
+    num_heads: usize,
+    head_dim: usize,
+    rope_theta: f32,
+) {
+    let half = head_dim / 2;
+    let pos_f = pos as f32;
+    for h in 0..num_heads {
+        let base = h * head_dim;
+        for i in 0..half {
+            let freq = 1.0_f32 / rope_theta.powf((2 * i) as f32 / (head_dim as f32));
+            let angle = pos_f * freq;
+            let (sin_a, cos_a) = angle.sin_cos();
+            let x0 = vec[base + 2 * i];
+            let x1 = vec[base + 2 * i + 1];
+            vec[base + 2 * i] = x0 * cos_a - x1 * sin_a;
+            vec[base + 2 * i + 1] = x0 * sin_a + x1 * cos_a;
+        }
+    }
+}
+
 /// Fused SwiGLU activation: `out[i] = silu(gate[i]) * up[i]`.
 pub fn swiglu(out: &mut [f32], gate: &[f32], up: &[f32]) {
     for i in 0..out.len() {
@@ -94,23 +118,252 @@ pub fn softmax_inplace(vals: &mut [f32]) {
     }
 }
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+
+/// Persistent thread pool for zero-overhead row-parallel matvec dispatch across up to 24 CPU cores.
+struct CpuWorkerPool {
+    num_workers: usize,
+    dispatch_lock: Mutex<()>,
+    shared: Arc<PoolShared>,
+}
+
+struct PoolShared {
+    state: Mutex<PoolJobState>,
+    cv: Condvar,
+    remaining: AtomicUsize,
+}
+
+struct PoolJobState {
+    generation: u64,
+    out_ptr: usize,
+    out_dim: usize,
+    fn_ptr: usize,
+    ctx_ptr: usize,
+}
+
+type ErasedRowFn = unsafe fn(ctx_ptr: usize, out_ptr: *mut f32, start_row: usize, end_row: usize);
+
+impl CpuWorkerPool {
+    fn global() -> &'static Self {
+        static POOL: OnceLock<CpuWorkerPool> = OnceLock::new();
+        POOL.get_or_init(|| {
+            let num_threads = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1)
+                .clamp(1, 24);
+            let num_workers = num_threads.saturating_sub(1);
+            let shared = Arc::new(PoolShared {
+                state: Mutex::new(PoolJobState {
+                    generation: 0,
+                    out_ptr: 0,
+                    out_dim: 0,
+                    fn_ptr: 0,
+                    ctx_ptr: 0,
+                }),
+                cv: Condvar::new(),
+                remaining: AtomicUsize::new(0),
+            });
+
+            for worker_idx in 0..num_workers {
+                let s = Arc::clone(&shared);
+                let total_threads = num_threads;
+                let _ = std::thread::Builder::new()
+                    .name(format!("smartllm-cpu-{worker_idx}"))
+                    .spawn(move || {
+                        let mut seen_gen = 0u64;
+                        loop {
+                            let (out_ptr, out_dim, fn_ptr, ctx_ptr) = {
+                                let mut guard = s.state.lock().unwrap();
+                                while guard.generation == seen_gen {
+                                    guard = s.cv.wait(guard).unwrap();
+                                }
+                                seen_gen = guard.generation;
+                                (guard.out_ptr, guard.out_dim, guard.fn_ptr, guard.ctx_ptr)
+                            };
+
+                            let chunk = out_dim.div_ceil(total_threads);
+                            let start = (worker_idx + 1) * chunk;
+                            if start < out_dim {
+                                let end = (start + chunk).min(out_dim);
+                                // SAFETY: `parallel_matvec_rows` blocks until `remaining == 0`,
+                                // guaranteeing `out_ptr` and `ctx_ptr` outlive this worker slice,
+                                // and each worker operates on a disjoint `[start..end)` range.
+                                unsafe {
+                                    let f: ErasedRowFn = std::mem::transmute(fn_ptr);
+                                    f(ctx_ptr, out_ptr as *mut f32, start, end);
+                                }
+                            }
+                            s.remaining.fetch_sub(1, Ordering::Release);
+                        }
+                    });
+            }
+
+            Self {
+                num_workers,
+                dispatch_lock: Mutex::new(()),
+                shared,
+            }
+        })
+    }
+
+    fn execute<F>(&self, out: &mut [f32], out_dim: usize, row_fn: &F)
+    where
+        F: Fn(usize) -> f32 + Sync,
+    {
+        let _dispatch_guard = self.dispatch_lock.lock().unwrap();
+        unsafe fn trampoline<F: Fn(usize) -> f32 + Sync>(
+            ctx_ptr: usize,
+            out_ptr: *mut f32,
+            start_row: usize,
+            end_row: usize,
+        ) {
+            let f = &*(ctx_ptr as *const F);
+            for r in start_row..end_row {
+                *out_ptr.add(r) = f(r);
+            }
+        }
+
+        let total_threads = self.num_workers + 1;
+        let chunk = out_dim.div_ceil(total_threads);
+
+        if self.num_workers > 0 {
+            self.shared
+                .remaining
+                .store(self.num_workers, Ordering::Release);
+            {
+                let mut guard = self.shared.state.lock().unwrap();
+                guard.out_ptr = out.as_mut_ptr() as usize;
+                guard.out_dim = out_dim;
+                guard.fn_ptr = trampoline::<F> as *const () as usize;
+                guard.ctx_ptr = (row_fn as *const F) as usize;
+                guard.generation = guard.generation.wrapping_add(1);
+            }
+            self.shared.cv.notify_all();
+        }
+
+        // Main thread executes chunk 0 immediately.
+        let main_end = chunk.min(out_dim);
+        for (r, slot) in out.iter_mut().enumerate().take(main_end) {
+            *slot = row_fn(r);
+        }
+
+        // Wait for all worker threads to finish their disjoint slices.
+        while self.shared.remaining.load(Ordering::Acquire) != 0 {
+            std::hint::spin_loop();
+        }
+    }
+}
+
+/// Runs a row-parallel matrix-vector kernel across up to 24 persistent CPU worker threads.
+/// Falls back to inline execution for small matrices to avoid dispatch overhead.
+fn parallel_matvec_rows<F>(out: &mut [f32], out_dim: usize, row_fn: F)
+where
+    F: Fn(usize) -> f32 + Sync,
+{
+    let safe_out_dim = out_dim.min(out.len());
+    if safe_out_dim < 256 {
+        for (r, slot) in out.iter_mut().enumerate().take(safe_out_dim) {
+            *slot = row_fn(r);
+        }
+        return;
+    }
+
+    CpuWorkerPool::global().execute(out, safe_out_dim, &row_fn);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn dot_bf16_avx2(weight_row_bytes: *const u8, x: *const f32, in_dim: usize) -> f32 {
+    use std::arch::x86_64::*;
+
+    let mut acc0 = _mm256_setzero_ps();
+    let mut acc1 = _mm256_setzero_ps();
+    let mut c = 0usize;
+    let limit16 = in_dim & !15;
+
+    while c < limit16 {
+        let b0 = _mm_loadu_si128(weight_row_bytes.add(c * 2) as *const __m128i);
+        let f0 = _mm256_castsi256_ps(_mm256_slli_epi32::<16>(_mm256_cvtepu16_epi32(b0)));
+        let x0 = _mm256_loadu_ps(x.add(c));
+        acc0 = _mm256_fmadd_ps(f0, x0, acc0);
+
+        let b1 = _mm_loadu_si128(weight_row_bytes.add((c + 8) * 2) as *const __m128i);
+        let f1 = _mm256_castsi256_ps(_mm256_slli_epi32::<16>(_mm256_cvtepu16_epi32(b1)));
+        let x1 = _mm256_loadu_ps(x.add(c + 8));
+        acc1 = _mm256_fmadd_ps(f1, x1, acc1);
+
+        c += 16;
+    }
+
+    let sum256 = _mm256_add_ps(acc0, acc1);
+    let hi = _mm256_extractf128_ps::<1>(sum256);
+    let lo = _mm256_castps256_ps128(sum256);
+    let sum128 = _mm_add_ps(lo, hi);
+    let shuf = _mm_movehdup_ps(sum128);
+    let sums = _mm_add_ps(sum128, shuf);
+    let shuf2 = _mm_movehl_ps(sums, sums);
+    let mut acc = _mm_cvtss_f32(_mm_add_ss(sums, shuf2));
+
+    while c < in_dim {
+        let off = c * 2;
+        let bits = u16::from_le_bytes([*weight_row_bytes.add(off), *weight_row_bytes.add(off + 1)]);
+        acc += bf16_to_f32(bits) * *x.add(c);
+        c += 1;
+    }
+    acc
+}
+
 /// Matrix-vector multiply over row-major BF16 bytes: `out[r] = dot(W[r, :], x)`.
+/// Uses AVX2+FMA SIMD + 24-core persistent thread pool on x86_64.
 pub fn matvec_bf16(out: &mut [f32], weight_bytes: &[u8], x: &[f32], out_dim: usize, in_dim: usize) {
-    for (r, out_slot) in out.iter_mut().enumerate().take(out_dim) {
+    #[cfg(target_arch = "x86_64")]
+    let use_avx2 = is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma");
+    #[cfg(not(target_arch = "x86_64"))]
+    let use_avx2 = false;
+
+    parallel_matvec_rows(out, out_dim, |r| {
         let row_byte_start = r * in_dim * 2;
-        let mut acc = 0.0_f32;
-        for c in 0..in_dim {
+        #[cfg(target_arch = "x86_64")]
+        if use_avx2 {
+            // SAFETY: `row_byte_start + in_dim * 2 <= weight_bytes.len()` and `x.len() >= in_dim`.
+            return unsafe {
+                dot_bf16_avx2(weight_bytes.as_ptr().add(row_byte_start), x.as_ptr(), in_dim)
+            };
+        }
+
+        let mut acc0 = 0.0_f32;
+        let mut acc1 = 0.0_f32;
+        let mut acc2 = 0.0_f32;
+        let mut acc3 = 0.0_f32;
+        let mut c = 0;
+        let limit = in_dim & !3;
+        while c < limit {
+            let off = row_byte_start + c * 2;
+            let b0 = u16::from_le_bytes([weight_bytes[off], weight_bytes[off + 1]]);
+            let b1 = u16::from_le_bytes([weight_bytes[off + 2], weight_bytes[off + 3]]);
+            let b2 = u16::from_le_bytes([weight_bytes[off + 4], weight_bytes[off + 5]]);
+            let b3 = u16::from_le_bytes([weight_bytes[off + 6], weight_bytes[off + 7]]);
+            acc0 += bf16_to_f32(b0) * x[c];
+            acc1 += bf16_to_f32(b1) * x[c + 1];
+            acc2 += bf16_to_f32(b2) * x[c + 2];
+            acc3 += bf16_to_f32(b3) * x[c + 3];
+            c += 4;
+        }
+        let mut acc = (acc0 + acc1) + (acc2 + acc3);
+        while c < in_dim {
             let off = row_byte_start + c * 2;
             let bits = u16::from_le_bytes([weight_bytes[off], weight_bytes[off + 1]]);
             acc += bf16_to_f32(bits) * x[c];
+            c += 1;
         }
-        *out_slot = acc;
-    }
+        acc
+    });
 }
 
 /// Matrix-vector multiply over row-major FP16 bytes.
 pub fn matvec_f16(out: &mut [f32], weight_bytes: &[u8], x: &[f32], out_dim: usize, in_dim: usize) {
-    for (r, out_slot) in out.iter_mut().enumerate().take(out_dim) {
+    parallel_matvec_rows(out, out_dim, |r| {
         let row_byte_start = r * in_dim * 2;
         let mut acc = 0.0_f32;
         for c in 0..in_dim {
@@ -118,13 +371,13 @@ pub fn matvec_f16(out: &mut [f32], weight_bytes: &[u8], x: &[f32], out_dim: usiz
             let bits = u16::from_le_bytes([weight_bytes[off], weight_bytes[off + 1]]);
             acc += f16_to_f32(bits) * x[c];
         }
-        *out_slot = acc;
-    }
+        acc
+    });
 }
 
 /// Matrix-vector multiply over row-major FP32 bytes.
 pub fn matvec_f32(out: &mut [f32], weight_bytes: &[u8], x: &[f32], out_dim: usize, in_dim: usize) {
-    for (r, out_slot) in out.iter_mut().enumerate().take(out_dim) {
+    parallel_matvec_rows(out, out_dim, |r| {
         let row_byte_start = r * in_dim * 4;
         let mut acc = 0.0_f32;
         for c in 0..in_dim {
@@ -137,8 +390,8 @@ pub fn matvec_f32(out: &mut [f32], weight_bytes: &[u8], x: &[f32], out_dim: usiz
             ]);
             acc += w * x[c];
         }
-        *out_slot = acc;
-    }
+        acc
+    });
 }
 
 /// Packed W4A16 (symmetric 4-bit weights + per-group FP32 scale) reducing PCIe/RAM transfer ~75%.
@@ -205,7 +458,7 @@ impl W4A16Matrix {
     /// Computes `out = W_dequant * x` directly from packed 4-bit weights (CPU Cold-Miss GEMV).
     pub fn matvec(&self, out: &mut [f32], x: &[f32]) {
         let groups_per_row = self.in_dim.div_ceil(self.group_size);
-        for (r, out_slot) in out.iter_mut().enumerate().take(self.out_dim) {
+        parallel_matvec_rows(out, self.out_dim, |r| {
             let mut acc = 0.0_f32;
             let row_base = r * self.in_dim;
             for c in 0..self.in_dim {
@@ -220,8 +473,8 @@ impl W4A16Matrix {
                 let scale = self.scales[r * groups_per_row + c / self.group_size];
                 acc += (q as f32 * scale) * x[c];
             }
-            *out_slot = acc;
-        }
+            acc
+        });
     }
 }
 
@@ -254,5 +507,22 @@ mod tests {
         let mut sw = [0.0; 4];
         swiglu(&mut sw, &x, &w);
         assert!(sw[0] > 0.7 && sw[0] < 0.75);
+    }
+
+    #[test]
+    fn test_parallel_matvec_bf16_matches_exact() {
+        let out_dim = 512usize;
+        let in_dim = 128usize;
+        let one_bf16 = ((1.0_f32.to_bits() >> 16) as u16).to_le_bytes();
+        let mut w_bytes = Vec::with_capacity(out_dim * in_dim * 2);
+        for _ in 0..(out_dim * in_dim) {
+            w_bytes.extend_from_slice(&one_bf16);
+        }
+        let x = vec![2.0_f32; in_dim];
+        let mut out = vec![0.0_f32; out_dim];
+        matvec_bf16(&mut out, &w_bytes, &x, out_dim, in_dim);
+        for (r, &v) in out.iter().enumerate() {
+            assert!((v - 256.0).abs() < 1e-3, "row {r} got {v}");
+        }
     }
 }
